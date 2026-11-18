@@ -307,6 +307,7 @@ def base_mol_from_inchi(inchi_str, useIsomericSmiles=True, removeCharges=False):
         std_mol = None
     return std_mol
 
+
 def draw_structure(smiles_str, image_path, image_size=500):
     """Draw structure for the compound with the given SMILES string as a PNG file.
 
@@ -331,101 +332,6 @@ def draw_structure(smiles_str, image_path, image_size=500):
     else:
         _discard = AllChem.Compute2DCoords(mol)
         Draw.MolToFile(mol, image_path, size=(image_size, image_size), fitImage=False)
-
-
-def _standardize_chemistry(df, standard='rdkit', smiles_col='rdkit_smiles', workers=1):
-    """Function used by merge_dataframes_by_smiles. Converts SMILES strings in a given column of a data frame
-    into either standardized salt-stripped SMILES strings or InChi strings.
-    """
-    smiles = list(df[smiles_col])
-    out = []
-    if standard.lower() == 'rdkit':
-        col = 'rdkit_smiles'
-        out = base_smiles_from_smiles(smiles, workers=workers)
-
-    elif standard.lower() == 'inchi':
-        col = 'InCHI'
-        for smi in smiles:
-            try:
-                mol = Chem.MolFromSmiles(smi)
-                out.append(Chem.inchi.MolToInchi(mol))
-            except (ValueError, RuntimeError):
-                out.append(f'Invalid SMILES: {smi}')
-    elif standard.lower() == 'name':
-        print('Name technique currently not implemented')
-    else:
-        raise ValueError(f'Unrecognized standardization type: {standard}')
-    df[col] = out
-
-    return df, col
-
-
-def _merge_values(values, strategy='list'):
-    """Function used by merge_dataframes_by_smiles. Returns a summary of the values in 'values', unless
-    'strategy' == 'list', in which case it returns values itself.
-    """
-    try:
-        values.remove('')
-    except ValueError:
-        pass
-
-    if values is None:
-        val = float('NaN')
-    elif strategy == 'list':
-        val = values
-    elif strategy == 'uniquelist':
-        val = list(set(values))
-    elif strategy == 'mean':
-        val = np.mean(values)
-    elif strategy == 'geomean':
-        val = np.geomean(values)
-    elif strategy == 'median':
-        val = np.median(values)
-    elif strategy == 'mode':
-        val = np.mode(values)
-    elif strategy == 'max':
-        val = max(values)
-    elif strategy == 'min':
-        val = min(values)
-    else:
-        raise ValueError(f'Unknown column merge strategy: {strategy}')
-
-    if type(val) is list and len(val) == 1:
-        val = val[0]
-    return val
-
-
-def _merge_dataframes_by_smiles(dataframes, smiles_col='rdkit_smiles', id_col='compound_id', how='outer', comparetype='rdkit',
-                               columnmerge=None, workers=1):
-    """Merge two dataframes labeled by SMILEs strings on a rdkit or InCHI canonicalization to identify shared compounds
-
-    DEPRECATED. This function was added by a developer no longer at ATOM and doesn't appear to be used by any
-    extant code.
-    """
-
-    left_df, joincol = _standardize_chemistry(dataframes[0], standard=comparetype, workers=workers)
-    for idx, df in enumerate(dataframes[1:]):
-        df, joincol = _standardize_chemistry(df, standard=comparetype, smiles_col='rdkit_smiles', workers=workers)
-        new_df = left_df.merge(df, how=how, on=[joincol])
-        new_df = new_df.fillna('')
-        if columnmerge is not None:
-            shared_cols = list(set(left_df.columns.values) & set(df.columns.values))
-            shared_cols.remove(joincol)
-            for col in shared_cols:
-                lCol = col + '_x'
-                rCol = col + '_y'
-                vals = list(zip(new_df[lCol], new_df[rCol]))
-                vals = [list(i) for i in vals]
-                if col == id_col:
-                    vals = [_merge_values(i, strategy='min') for i in vals]
-                else:
-                    vals = [_merge_values(i, strategy=columnmerge) for i in vals]
-
-                new_df[col] = vals
-                new_df = new_df.drop([lCol, rCol], axis=1)
-        left_df = new_df
-
-    return left_df
 
 
 def smiles_to_inchi_key(smiles):

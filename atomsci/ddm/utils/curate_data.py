@@ -1,4 +1,10 @@
 import os
+import logging
+import uuid
+from typing import Literal, Optional, Union
+
+import rdkit
+import scipy
 import shutil
 
 import matplotlib.pyplot as plt
@@ -8,6 +14,11 @@ from scipy.optimize import minimize_scalar
 from scipy.stats import norm
 
 from atomsci.ddm.utils.struct_utils import base_smiles_from_smiles
+from atomsci.ddm.pipeline.model_datasets import (
+    Dataset, DatasetColumns, DatasetError, RowDiagnostic, RowLineage, derive_rows, source_frame,
+)
+
+log = logging.getLogger(__name__)
 
 feather_supported = True
 try:
@@ -35,6 +46,74 @@ average_and_remove_duplicates (column, tolerance, list_bad_duplicates, data)
 summarize_data(column, num_bins, title, units, filepath, data)..............prints mix/max/avg/histogram
 """
 
+
+def standardize_relations(dset_df, db=None, rel_col=None, output_rel_col=None, invert=False):
+    """Standardizes censoring operators
+
+        Standardize the censoring operators to =, < or >, and remove any rows whose operators
+        don't map to a standard one. There is a special case for db='ChEMBL' that strips
+        the extra "'"s around relationship symbols. Assumes relationship columns are
+        'Standard Relation', 'standard_relation' and 'activity_prefix' for ChEMBL, DTC and GoStar respectively.
+
+        This function makes the following mappings: ">" to ">", ">=" to ">", "<" to "<",
+        "<=" to "<", and "=" to "=". All other relations are removed from the DataFrame.
+
+    Args:
+        dset_df (DataFrame): Input DataFrame. Must contain either 'Standard Relation'
+           or 'standard_relation'
+
+        db (str): Source database. Must be either 'GoStar', 'DTC' or 'ChEMBL'. Required if rel_col is not specified.
+
+        rel_col (str): Column containing relational operators. If specified, overrides the default relation column
+           for db.
+
+        output_rel_col (str): If specified, put the standardized operators in a new column with this name and leave
+           the original operator column unchanged.
+
+        invert (bool): If true, replace the inequality operators with their inverses. This is useful when a reported
+           value such as IC50 is converted to its negative log such as pIC50.
+
+    Returns:
+        DataFrame: Dataframe with the standardized relationship sybmols
+
+    """
+    if rel_col is None:
+        relation_cols = {'ChEMBL': 'standard_relation', 'DTC': 'standard_relation', 'GoStar': 'activity_prefix'}
+        try:
+            rel_col = relation_cols[db]
+        except KeyError:
+            raise ValueError(f"Unknown database {db} for standardize_relations")
+
+    if output_rel_col is None:
+        output_rel_col = rel_col
+
+    try:
+        dset_df[rel_col] = dset_df[rel_col].fillna('=')
+    except KeyError:
+        raise ValueError(f"Dataset doesn't contain relation column {rel_col} expected for source database {db}")
+    ops = dset_df[rel_col].values
+    if db == 'ChEMBL':
+        # Remove annoying quotes around operators
+        ops = [op.lstrip("'").rstrip("'") for op in ops]
+    op_dict = {
+        ">=": ">",
+        "<": "<",
+        "<=": "<",
+        ">": ">",
+        ">R": ">",
+        ">=R": ">",
+        "<R": "<",
+        "<=R": "<",
+        "~": "=",
+        "=": "="
+    }
+    ops = np.array([op_dict.get(op, "@") for op in ops])
+    if invert:
+        inv_op = {'>': '<', '<': '>'}
+        ops = np.array([inv_op.get(op, op) for op in ops])
+    dset_df[output_rel_col] = ops
+    dset_df = dset_df[dset_df[output_rel_col] != "@"].copy()
+    return dset_df
 
 # ******************************************************************************************************************************************
 def set_group_permissions(path, system='AD', owner='GSK'):
@@ -159,10 +238,8 @@ def mle_censored_mean(cmpd_df, std_est, value_col='PIC50', relation_col='relatio
         # Then minimize it
         opt_res = minimize_scalar(loglik, method='brent')
         if not opt_res.success:
-            if 'message' in opt_res:
-                print(f'Likelihood maximization failed, message is: "{opt_res.message}"')
-            else:
-                print('Likelihood maximization failed')
+            log.warning('Likelihood maximization failed: %s',
+                        opt_res.get('message', 'no optimizer message'))
             mle_value = nan
         else:
             mle_value = opt_res.x
@@ -170,7 +247,424 @@ def mle_censored_mean(cmpd_df, std_est, value_col='PIC50', relation_col='relatio
 
 
 # ******************************************************************************************************************************************
-def aggregate_assay_data(assay_df, value_col='VALUE_NUM', output_value_col=None,
+def aggregate_assay_data(
+    assay_df: Union[Dataset, pd.DataFrame],
+    value_col: str = "VALUE_NUM",
+    output_value_col: Optional[str] = None,
+    label_actives: bool = True,
+    active_thresh: Optional[float] = None,
+    id_col: Optional[str] = None,
+    smiles_col: Optional[str] = None,
+    relation_col: Optional[str] = "VALUE_FLAG",
+    date_col: Optional[str] = None,
+    verbose: bool = False,
+    *,
+    metadata_policy: Literal["drop", "require_equal"] = "drop",
+    measurement_error: Optional[float] = None,
+    strict: bool = False,
+) -> Union[Dataset, pd.DataFrame]:
+    """Aggregate one assay by standardized molecular identity.
+
+    Dataset input returns a new Dataset with parent fingerprints, parameters,
+    implementation versions, row lineage, and exclusion diagnostics. Compound-ID
+    and supplied-SMILES column names are preserved. Use the declared molecular
+    identity by default; it is not standardized again. If unavailable, generate
+    parent SMILES using base_smiles_from_smiles with its default chemistry options.
+    A supplied smiles_col must be one of those declared roles. The representative
+    ID is lexicographically smallest; its supplied SMILES is retained. Aggregate
+    rows receive new internal IDs linked to every contributing measurement.
+
+    Specify relation_col for censoring, or None explicitly for uncensored data.
+    Missing relations mean equality; unknown operators exclude their rows. The
+    Gaussian censored-mean calculation and replicate RMSD match legacy behavior
+    on clean inputs. An optional positive measurement_error replaces the estimate.
+    A zero/nonfinite estimate excludes groups needing mixed-censoring likelihoods
+    rather than silently substituting another error model. Failed structures,
+    nonfinite measurements, missing IDs, and invalid requested dates also receive
+    diagnostics. strict=True rejects exclusions instead of returning them.
+
+    Unselected source metadata is dropped by default and its column names recorded
+    in derivation configuration. require_equal preserves metadata only when all
+    values agree within each group; conflicts are fatal. Other declared tasks and
+    feature columns are always dropped explicitly, never averaged implicitly.
+    Optional date_col uses the earliest contributing timestamp. Activity labeling
+    retains the legacy threshold rule, including all-active labels when no
+    threshold is available. The resolved threshold is recorded.
+
+    DataFrame input uses an isolated compatibility adapter and returns the legacy
+    four-column table (plus optional date/activity columns), with original default
+    column names and scientific behavior. Dataset-only options are rejected on
+    that path. Neither path writes files or mutates the caller's input.
+    """
+    # Preserve the existing DataFrame entrypoint through its isolated adapter.
+    if isinstance(assay_df, pd.DataFrame):
+        if metadata_policy != "drop" or measurement_error is not None or strict:
+            raise DatasetError(
+                "Metadata policies, measurement_error, and strict mode require Dataset input"
+            )
+        if relation_col is None:
+            raise DatasetError(
+                "For uncensored DataFrame input, provide an explicit equality column"
+            )
+        return _aggregate_assay_dataframe(
+            assay_df,
+            value_col,
+            output_value_col,
+            label_actives,
+            active_thresh,
+            id_col or "CMPD_NUMBER",
+            smiles_col or "rdkit_smiles",
+            relation_col,
+            date_col,
+            verbose,
+        )
+
+    # Validate Dataset options before applying any scientific transformation.
+    if not isinstance(assay_df, Dataset):
+        raise DatasetError("aggregate_assay_data requires a Dataset or DataFrame")
+    if metadata_policy not in ("drop", "require_equal"):
+        raise DatasetError("metadata_policy must be drop or require_equal")
+    for name, value in [
+        ("label_actives", label_actives),
+        ("strict", strict),
+        ("verbose", verbose),
+    ]:
+        if not isinstance(value, (bool, np.bool_)):
+            raise DatasetError(f"{name} must be a boolean")
+    label_actives, strict, verbose = bool(label_actives), bool(strict), bool(verbose)
+    for name, value in [
+        ("active_thresh", active_thresh),
+        ("measurement_error", measurement_error),
+    ]:
+        if value is not None and (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.number))
+            or not np.isfinite(value)
+        ):
+            raise DatasetError(f"{name} must be a finite number")
+    if measurement_error is not None and measurement_error <= 0:
+        raise DatasetError("measurement_error must be positive")
+    active_thresh = float(active_thresh) if active_thresh is not None else None
+    measurement_error = (
+        float(measurement_error) if measurement_error is not None else None
+    )
+
+    # Resolve declared source roles and protect the aggregate output schema.
+    source = assay_df
+    roles = source.columns
+    id_col = roles.id_col if id_col is None else id_col
+    if id_col != roles.id_col:
+        raise DatasetError("id_col must match the Dataset compound-ID role")
+    smiles_col = smiles_col or roles.molecular_identity_col or roles.smiles_col
+    if smiles_col not in (roles.smiles_col, roles.molecular_identity_col):
+        raise DatasetError(
+            "smiles_col must match a declared supplied-SMILES or molecular-identity role"
+        )
+    identity_prepared = smiles_col == roles.molecular_identity_col
+    identity_col = (
+        smiles_col
+        if identity_prepared
+        else (
+            "base_rdkit_smiles"
+            if roles.smiles_col != "base_rdkit_smiles"
+            else "standardized_rdkit_smiles"
+        )
+    )
+    frame = source_frame(source)
+    required = [value_col] + ([relation_col] if relation_col is not None else [])
+    required += [date_col] if date_col is not None else []
+    missing = [name for name in required if name not in frame]
+    if missing:
+        raise DatasetError(f"Aggregation columns are missing: {missing}")
+    if not identity_prepared and identity_col in frame:
+        raise DatasetError(
+            f"Declare existing {identity_col!r} as molecular_identity_col instead of overwriting it"
+        )
+    output_value_col = value_col if output_value_col is None else output_value_col
+    output_relation_col = relation_col or "relation"
+    output_names = [
+        id_col,
+        roles.smiles_col,
+        identity_col,
+        output_relation_col,
+        output_value_col,
+    ]
+    output_names += [date_col] if date_col is not None else []
+    output_names += ["active"] if label_actives else []
+    if len(set(output_names)) != len(output_names) or any(
+        not name for name in output_names
+    ):
+        raise DatasetError(
+            "Aggregate output columns must have distinct, nonempty names"
+        )
+
+    # Prepare numerical measurements, censoring flags, and optional dates.
+    values = pd.Series(
+        pd.to_numeric(frame[value_col], errors="coerce").to_numpy(
+            dtype=float, na_value=np.nan
+        ),
+        index=frame.index,
+    )
+    relations = (
+        frame[relation_col].fillna("")
+        if relation_col is not None
+        else pd.Series("", index=frame.index)
+    )
+    dates = (
+        pd.to_datetime(frame[date_col], errors="coerce", utc=True)
+        if date_col is not None
+        else None
+    )
+
+    # Diagnose invalid inputs and standardize molecules only when identity is absent.
+    diagnostics = []
+    identities = {}
+    for row_id, row in frame.iterrows():
+        reason = None
+        compound_id, supplied_smiles = row[id_col], row[roles.smiles_col]
+        if pd.isna(compound_id) or (
+            isinstance(compound_id, str) and not compound_id.strip()
+        ):
+            reason = "Missing compound ID"
+        elif not isinstance(supplied_smiles, str) or not supplied_smiles.strip():
+            reason = "Missing supplied SMILES"
+        elif not np.isfinite(values.loc[row_id]):
+            reason = "Missing or nonfinite assay measurement"
+        elif relations.loc[row_id] not in ("", "=", "<", ">"):
+            reason = f"Unsupported censoring operator: {relations.loc[row_id]!r}"
+        elif dates is not None and pd.isna(dates.loc[row_id]):
+            reason = "Missing or invalid assay date"
+        if reason is None:
+            identity = (
+                row[smiles_col]
+                if identity_prepared
+                else base_smiles_from_smiles(row[smiles_col])
+            )
+            if not isinstance(identity, str) or not identity.strip():
+                reason = "Molecular standardization failed or standardized identity is missing"
+            else:
+                identities[row_id] = identity
+        if reason is not None:
+            diagnostics.append(
+                RowDiagnostic(
+                    row_id=row_id,
+                    compound_id=None if pd.isna(compound_id) else str(compound_id),
+                    smiles=supplied_smiles
+                    if isinstance(supplied_smiles, str)
+                    else None,
+                    stage="aggregate_assay_data",
+                    reason=reason,
+                )
+            )
+    if strict and (diagnostics or source.diagnostics):
+        raise DatasetError("Strict aggregation rejects source/measurement exclusions")
+
+    # Assemble usable inputs and estimate the shared measurement-error model.
+    usable = frame.loc[list(identities)].copy()
+    usable[identity_col] = pd.Series(identities, dtype="string")
+    usable[value_col] = values.loc[usable.index].astype(float)
+    # The numerical helpers accept a relation column even for uncensored data.
+    usable[output_relation_col] = relations.loc[usable.index]
+    std_est = (
+        float(measurement_error)
+        if measurement_error is not None
+        else float(
+            replicate_rmsd(
+                usable,
+                smiles_col=identity_col,
+                value_col=value_col,
+                relation_col=output_relation_col,
+            )
+        )
+    )
+
+    # Decide explicitly which source metadata can survive aggregation.
+    consumed = {
+        id_col,
+        roles.smiles_col,
+        smiles_col,
+        identity_col,
+        value_col,
+        relation_col,
+        date_col,
+    }
+    other_responses_features = set(roles.response_cols + roles.feature_cols) - {
+        value_col
+    }
+    metadata_cols = [
+        c for c in frame if c not in consumed and c not in other_responses_features
+    ]
+    preserved_metadata = metadata_cols if metadata_policy == "require_equal" else []
+    if set(preserved_metadata).intersection(output_names):
+        raise DatasetError(
+            "Preserved metadata conflicts with aggregate output column names"
+        )
+
+    # Aggregate each molecular group and record all contributing measurement IDs.
+    records, row_ids, lineage = [], [], []
+    for identity, group in usable.groupby(identity_col, sort=True, observed=True):
+        mixed_censoring = group[output_relation_col].isin(["<", ">"]).any() and not (
+            (group[output_relation_col] == "<").all()
+            or (group[output_relation_col] == ">").all()
+        )
+        if mixed_censoring and (not np.isfinite(std_est) or std_est <= 0):
+            value, relation = float("nan"), ""
+            failure = "Mixed censoring requires a positive measurement error; provide measurement_error"
+        else:
+            failure = "Censored-mean optimization produced a nonfinite aggregate"
+            try:
+                value, relation = mle_censored_mean(
+                    group,
+                    std_est,
+                    value_col=value_col,
+                    relation_col=output_relation_col,
+                )
+            except (ValueError, RuntimeError, FloatingPointError) as exc:
+                value, relation = float("nan"), ""
+                failure = f"Censored-mean optimization failed: {exc}"
+        if not np.isfinite(value):
+            for row_id in group.index:
+                diagnostics.append(
+                    RowDiagnostic(
+                        row_id=row_id,
+                        compound_id=str(group.loc[row_id, id_col]),
+                        smiles=group.loc[row_id, roles.smiles_col],
+                        stage="aggregate_assay_data",
+                        reason=failure,
+                    )
+                )
+            if strict:
+                raise DatasetError(failure)
+            continue
+
+        # Select a representative identifier while preserving its supplied SMILES.
+        representative = min(
+            group.index, key=lambda row_id: str(group.loc[row_id, id_col])
+        )
+        record = {
+            id_col: group.loc[representative, id_col],
+            roles.smiles_col: group.loc[representative, roles.smiles_col],
+            identity_col: identity,
+            output_relation_col: relation,
+            output_value_col: float(value),
+        }
+        if dates is not None:
+            record[date_col] = dates.loc[group.index].min().isoformat()
+        for column in preserved_metadata:
+            series = group[column]
+            if series.isna().all():
+                record[column] = None
+            elif series.isna().any() or series.nunique(dropna=True) != 1:
+                raise DatasetError(
+                    f"Conflicting metadata {column!r} for molecular identity {identity!r}"
+                )
+            else:
+                record[column] = series.iloc[0]
+
+        # Aggregates receive fresh row IDs, with explicit many-to-one lineage.
+        row_id = str(uuid.uuid4())
+        records.append(record)
+        row_ids.append(row_id)
+        lineage.extend(
+            RowLineage(
+                row_id=row_id,
+                parent_fingerprint=source.fingerprint,
+                parent_row_id=parent_id,
+            )
+            for parent_id in group.index
+        )
+
+    # Assemble aggregate responses and apply the existing activity-threshold rule.
+    output = pd.DataFrame(
+        records, columns=[c for c in output_names if c != "active"] + preserved_metadata
+    )
+    output[output_value_col] = output[output_value_col].astype(float)
+    resolved_thresh = float(active_thresh) if active_thresh is not None else None
+    if label_actives:
+        censored = output.loc[output[output_relation_col] == "<", output_value_col]
+        if resolved_thresh is None and len(censored):
+            resolved_thresh = float(censored.min())
+        if resolved_thresh is None:
+            output["active"] = pd.Series(1, index=output.index, dtype=int)
+        else:
+            output["active"] = (
+                (output[output_relation_col] != "<")
+                & (output[output_value_col] > resolved_thresh)
+            ).astype(int)
+
+    # Record output roles, scientific parameters, and coverage for the derived snapshot.
+    columns = DatasetColumns(
+        id_col=id_col,
+        smiles_col=roles.smiles_col,
+        molecular_identity_col=identity_col,
+        response_cols=(output_value_col,) + (("active",) if label_actives else ()),
+    )
+    configuration = {
+        "value_col": value_col,
+        "output_value_col": output_value_col,
+        "id_col": id_col,
+        "smiles_col": smiles_col,
+        "identity_col": identity_col,
+        "relation_col": relation_col,
+        "output_relation_col": output_relation_col,
+        "date_col": date_col,
+        "label_actives": label_actives,
+        "active_thresh": active_thresh,
+        "resolved_active_thresh": resolved_thresh,
+        "metadata_policy": metadata_policy,
+        "dropped_columns": [c for c in frame if c not in output],
+        "measurement_error": measurement_error,
+        "estimated_measurement_error": std_est if np.isfinite(std_est) else None,
+        "standardization": "declared_identity"
+        if identity_prepared
+        else {
+            "function": "base_smiles_from_smiles",
+            "useIsomericSmiles": True,
+            "removeCharges": False,
+            "useCanonicalTautomers": False,
+        },
+        "representative_id": "lexicographically_smallest; first source occurrence on ties",
+        "source_rows": len(source),
+        "contributing_rows": len(lineage),
+        "excluded_rows": len({d.row_id for d in diagnostics}),
+        "output_rows": len(output),
+        "strict": strict,
+    }
+
+    # Logs summarize progress; detailed exclusions remain in the machine-readable result.
+    if diagnostics:
+        log.warning(
+            "Assay aggregation excluded %d rows; inspect result diagnostics",
+            configuration["excluded_rows"],
+        )
+    if verbose:
+        log.info(
+            "Aggregated %d contributing rows into %d molecules; excluded %d rows",
+            len(lineage),
+            len(output),
+            configuration["excluded_rows"],
+        )
+    return derive_rows(
+        source,
+        output,
+        operation="aggregate_assay_data",
+        columns=columns,
+        row_ids=row_ids,
+        lineage=lineage,
+        configuration=configuration,
+        diagnostics=diagnostics,
+        strict=strict,
+        versions={
+            "implementation": "ampl.aggregate_assay_data.v1",
+            "rdkit": rdkit.__version__,
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+            "scipy": scipy.__version__,
+        },
+    )
+
+
+def _aggregate_assay_dataframe(assay_df, value_col='VALUE_NUM', output_value_col=None,
                          label_actives=True,
                          active_thresh=None,
                          id_col='CMPD_NUMBER', smiles_col='rdkit_smiles', relation_col='VALUE_FLAG', date_col=None, verbose=False):
@@ -504,7 +998,8 @@ def get_rdkit_smiles_parent (data):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-def remove_outlier_replicates(df, response_col='pIC50', id_col='compound_id', max_diff_from_median=1.0):
+def remove_outlier_replicates(df, response_col='pIC50', id_col='compound_id', max_diff_from_median=1.0,
+                             *, emit_messages=True):
     """Examine groups of replicate measurements for compounds identified by compound ID and compute median response
     for each group. Eliminate measurements that differ by more than a given value from the median; note that
     in some groups this will result in all replicates being deleted. This function should be used together with
@@ -519,6 +1014,9 @@ def remove_outlier_replicates(df, response_col='pIC50', id_col='compound_id', ma
 
         max_diff_from_median (float): Maximum absolute difference from median value allowed for retained replicates.
 
+        emit_messages (bool): Emit legacy print summaries by default. Dataset
+            adapters disable them and return structured exclusion diagnostics.
+
     Returns:
         result_df (DataFrame): Filtered data frame with outlier replicates removed. Rows with NaN values in the 
             response column are removed as a preprocessing step before outlier detection.
@@ -527,7 +1025,7 @@ def remove_outlier_replicates(df, response_col='pIC50', id_col='compound_id', ma
     
     prev_len = len(df)
     df = df.dropna(subset=[response_col])
-    if prev_len != len(df):
+    if emit_messages and prev_len != len(df):
         print(f"Removed {prev_len - len(df)} rows with missing {response_col} values")
     
     fr_df = freq_table(df, id_col, min_freq=2)
@@ -541,7 +1039,7 @@ def remove_outlier_replicates(df, response_col='pIC50', id_col='compound_id', ma
         return g_df[keep]
     filt_df = gby.apply(filter_outliers)
     n_removed = len(has_rep_df) - len(filt_df)
-    if n_removed > 0:
+    if emit_messages and n_removed > 0:
         print(f"Removed {n_removed} {response_col} replicate measurements that were > {max_diff_from_median} from median")
     result_df = pd.concat([filt_df, no_rep_df], ignore_index=True)
     return result_df

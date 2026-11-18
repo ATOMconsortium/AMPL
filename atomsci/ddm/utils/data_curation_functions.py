@@ -12,6 +12,7 @@ import pandas as pd
 
 import atomsci.ddm.utils.datastore_functions as dsf
 from atomsci.ddm.utils import curate_data
+from atomsci.ddm.utils.curate_data import standardize_relations
 from atomsci.ddm.utils.struct_utils import base_smiles_from_smiles, mols_from_smiles
 
 
@@ -82,74 +83,6 @@ def exclude_organometallics(df, smiles_col='rdkit_smiles'):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-def standardize_relations(dset_df, db=None, rel_col=None, output_rel_col=None, invert=False):
-    """Standardizes censoring operators
-
-        Standardize the censoring operators to =, < or >, and remove any rows whose operators
-        don't map to a standard one. There is a special case for db='ChEMBL' that strips
-        the extra "'"s around relationship symbols. Assumes relationship columns are
-        'Standard Relation', 'standard_relation' and 'activity_prefix' for ChEMBL, DTC and GoStar respectively.
-
-        This function makes the following mappings: ">" to ">", ">=" to ">", "<" to "<",
-        "<=" to "<", and "=" to "=". All other relations are removed from the DataFrame.
-
-    Args:
-        dset_df (DataFrame): Input DataFrame. Must contain either 'Standard Relation'
-           or 'standard_relation'
-
-        db (str): Source database. Must be either 'GoStar', 'DTC' or 'ChEMBL'. Required if rel_col is not specified.
-
-        rel_col (str): Column containing relational operators. If specified, overrides the default relation column
-           for db.
-
-        output_rel_col (str): If specified, put the standardized operators in a new column with this name and leave
-           the original operator column unchanged.
-
-        invert (bool): If true, replace the inequality operators with their inverses. This is useful when a reported
-           value such as IC50 is converted to its negative log such as pIC50.
-
-    Returns:
-        DataFrame: Dataframe with the standardized relationship sybmols
-
-    """
-    if rel_col is None:
-        relation_cols = {'ChEMBL': 'standard_relation', 'DTC': 'standard_relation', 'GoStar': 'activity_prefix'}
-        try:
-            rel_col = relation_cols[db]
-        except KeyError:
-            raise ValueError(f"Unknown database {db} for standardize_relations") 
-
-    if output_rel_col is None:
-        output_rel_col = rel_col
-
-    try:
-        dset_df[rel_col] = dset_df[rel_col].fillna('=')
-    except KeyError:
-        raise ValueError(f"Dataset doesn't contain relation column {rel_col} expected for source database {db}")
-    ops = dset_df[rel_col].values
-    if db == 'ChEMBL':
-        # Remove annoying quotes around operators
-        ops = [op.lstrip("'").rstrip("'") for op in ops]
-    op_dict = {
-        ">=": ">",
-        "<": "<",
-        "<=": "<",
-        ">": ">",
-        ">R": ">",
-        ">=R": ">",
-        "<R": "<",
-        "<=R": "<",
-        "~": "=",
-        "=": "="
-    }
-    ops = np.array([op_dict.get(op, "@") for op in ops])
-    if invert:
-        inv_op = {'>': '<', '<': '>'}
-        ops = np.array([inv_op.get(op, op) for op in ops])
-    dset_df[output_rel_col] = ops
-    dset_df = dset_df[dset_df[output_rel_col] != "@"].copy()
-    return dset_df
-
 # ----------------------------------------------------------------------------------------------------------------------
 # DTC-specific curation functions
 # ----------------------------------------------------------------------------------------------------------------------
