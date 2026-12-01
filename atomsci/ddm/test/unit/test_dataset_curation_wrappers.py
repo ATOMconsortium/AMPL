@@ -20,6 +20,7 @@ from atomsci.ddm.pipeline.model_datasets import (
 from atomsci.ddm.pipeline.curation import (
     aggregate_assay_data,
     base_smiles_from_smiles,
+    convert_Ki_to_pKi,
     remove_outlier_replicates,
 )
 
@@ -324,6 +325,69 @@ def test_column_role_names_match_parameter_parser():
     assert set(DatasetColumns.schema()["properties"]) == expected
     assert not hasattr(roles, "compound_id")
     assert not hasattr(roles, "task_columns")
+
+
+def test_ki_conversion_records_lineage_roles_diagnostics_and_roundtrip(tmp_path):
+    frame = pd.DataFrame({
+        "id": ["a"] * 8,
+        "smiles": ["CCO"] * 8,
+        "value": [100.0, 1.0, 0.0, -1.0, np.nan, np.inf, "bad", 1.0],
+        "standard_units": ["nM", "µM", "nM", "nM", "nM", "nM", "nM", "M"],
+        "relation": [">", "<"] * 4,
+        "other": [2.0] * 8,
+        "feature": [3.0] * 8,
+    })
+    parent = Dataset(frame, DatasetColumns(
+        id_col="id", smiles_col="smiles", response_cols=("value", "other"),
+        feature_cols=("feature",),
+    ))
+    result = convert_Ki_to_pKi(parent, value_col="value")
+    np.testing.assert_allclose(result.data["pKi"], [7.0, 6.0])
+    assert result.row_ids == parent.row_ids[:2]
+    assert result.columns.response_cols == ("pKi", "other")
+    assert result.columns.feature_cols == ("feature",)
+    assert result.data["relation"].tolist() == [">", "<"]
+    pd.testing.assert_frame_equal(result.data.drop(columns="pKi"), frame.iloc[:2])
+    pd.testing.assert_frame_equal(parent.data, frame)
+    assert len(result.lineage) == 2 and len(result.diagnostics) == 6
+    assert {d.row_id for d in result.diagnostics} == set(parent.row_ids[2:])
+    assert len(result.history) == 1
+    assert result.history[0].operation == "convert_Ki_to_pKi"
+    assert result.history[0].configuration["unit_factors_to_molar"] == {"nM": 1e-9, "µM": 1e-6}
+    save_dataset(result, tmp_path / "pki")
+    restored = load_dataset(tmp_path / "pki")
+    assert restored.equals(result) and restored.history == result.history
+    assert restored.lineage == result.lineage and restored.diagnostics == result.diagnostics
+    with pytest.raises(DatasetError, match="Strict"):
+        convert_Ki_to_pKi(parent, value_col="value", strict=True)
+    with pytest.raises(DatasetError, match="exactly one task"):
+        convert_Ki_to_pKi(parent)
+
+
+def test_ki_conversion_custom_units_empty_inputs_and_validation():
+    parent = dataset(pd.DataFrame({
+        "id": ["a"], "smiles": ["CCO"], "value": [1e-8], "standard_units": ["M"],
+    }))
+    result = convert_Ki_to_pKi(
+        parent, output_value_col="value", unit_factors_to_molar={"M": 1.0},
+    )
+    assert result.data.loc[0, "value"] == 8.0
+    assert result.columns == parent.columns
+    assert len(convert_Ki_to_pKi(dataset(parent.data.iloc[:0]))) == 0
+    for mapping in ({}, {"M": 0.0}, {"M": np.inf}, {"M": True}, {"M": "bad"}):
+        with pytest.raises(DatasetError, match="[Uu]nit"):
+            convert_Ki_to_pKi(parent, unit_factors_to_molar=mapping)
+    with pytest.raises(DatasetError, match="missing"):
+        convert_Ki_to_pKi(parent, unit_col="missing")
+    with pytest.raises(DatasetError, match="identity"):
+        convert_Ki_to_pKi(parent, output_value_col="smiles")
+    with pytest.raises(DatasetError, match="distinct"):
+        convert_Ki_to_pKi(parent, output_value_col="standard_units")
+    with pytest.raises(DatasetError, match="boolean"):
+        convert_Ki_to_pKi(parent, strict="yes")
+    numerical = dataset(parent.data.assign(value=1e-320, standard_units="nM"))
+    failed = convert_Ki_to_pKi(numerical)
+    assert len(failed) == 0 and "Numerical" in failed.diagnostics[0].reason
 
 
 def test_version1_artifact_roles_and_fingerprint_survive_public_renaming(tmp_path):

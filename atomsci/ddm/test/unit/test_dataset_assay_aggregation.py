@@ -313,8 +313,17 @@ def test_notebook_executes_and_preserves_provenance(tmp_path, monkeypatch):
         namespace["aggregated"].history[-1].configuration["standardization"]
         == "declared_identity"
     )
-    for name in namespace["snapshots"]:
-        assert (namespace["output_root"] / name / "manifest.json").is_file()
+    run = namespace["run"]
+    restored_run = namespace["restored_run"]
+    assert run.status == "completed" and restored_run.snapshot_ids == run.snapshot_ids
+    assert len(run.snapshots) == 6
+    manifest = json.loads((namespace["output_root"] / "manifest.json").read_text())
+    for record in manifest["snapshots"]:
+        assert (
+            namespace["output_root"] / record["artifact_path"] / "manifest.json"
+        ).is_file()
+    assert restored_run.ancestors("aggregated", namespace["example_row"]) == namespace["trace"]
+    assert namespace["report_html"].is_file() and namespace["report_zip"].is_file()
 
 
 @pytest.mark.parametrize(

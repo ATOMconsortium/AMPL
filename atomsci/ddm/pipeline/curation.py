@@ -6,7 +6,7 @@ model backends. All operations return new snapshots and write no files.
 
 import logging
 import uuid
-from typing import Literal, Optional
+from typing import Literal, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -290,6 +290,144 @@ def standardize_relations(
     if len(result) < len(dataset):
         log.warning(
             "Relation standardization excluded %d rows; inspect diagnostics",
+            len(dataset) - len(result),
+        )
+    return result
+
+
+def convert_Ki_to_pKi(
+    dataset: Dataset,
+    value_col: Optional[str] = None,
+    unit_col: str = "standard_units",
+    output_value_col: str = "pKi",
+    *,
+    unit_factors_to_molar: Optional[Mapping[str, float]] = None,
+    strict: bool = False,
+) -> Dataset:
+    """Convert positive Ki concentrations to pKi and record row derivation.
+
+    Compute -log10(Ki in molar units). Default units match the tutorial (nM
+    and µM); supply a mapping of unit strings to positive finite molar factors
+    for other units. Missing, nonnumeric, nonpositive or nonfinite measurements,
+    unsupported units, and numerical failures are excluded with diagnostics.
+    strict rejects exclusions/inherited diagnostics.
+
+    Resolve an omitted value_col only for a single declared response. Replace
+    that response role with output_value_col, preserving other tasks, features,
+    metadata, source values, surviving row IDs and order. Output must be new or
+    the input value column. This operation does not change censoring operators:
+    use standardize_relations(..., invert=True) separately for Ki inequalities.
+    Return a new snapshot without writing files or mutating the source.
+    """
+    # Validate options before accessing rows or performing numerical conversion.
+    if not isinstance(dataset, Dataset):
+        raise DatasetError("Ki conversion requires a Dataset")
+    if not isinstance(strict, bool):
+        raise DatasetError("strict must be a boolean")
+    roles = dataset.columns
+    if value_col is None:
+        if len(roles.response_cols) != 1:
+            raise DatasetError(
+                "Specify value_col when the Dataset does not have exactly one task"
+            )
+        value_col = roles.response_cols[0]
+    for name, value in (
+        ("value_col", value_col),
+        ("unit_col", unit_col),
+        ("output_value_col", output_value_col),
+    ):
+        if not isinstance(value, str) or not value:
+            raise DatasetError(f"{name} must be a nonempty column name")
+
+    factors = {"nM": 1e-9, "µM": 1e-6}
+    if unit_factors_to_molar is not None:
+        if not isinstance(unit_factors_to_molar, Mapping):
+            raise DatasetError("unit_factors_to_molar must be a mapping")
+        factors = dict(unit_factors_to_molar)
+    if not factors:
+        raise DatasetError("unit_factors_to_molar must not be empty")
+    for unit, factor in factors.items():
+        if (
+            not isinstance(unit, str) or not unit
+            or isinstance(factor, bool)
+            or not isinstance(factor, (int, float, np.integer, np.floating))
+            or not np.isfinite(factor) or factor <= 0
+        ):
+            raise DatasetError(
+                "Unit factors require nonempty names and positive finite numbers"
+            )
+    factors = {unit: float(factor) for unit, factor in factors.items()}
+
+    # Protect identity/features and prevent accidental metadata/task overwrites.
+    frame = source_frame(dataset)
+    missing = [column for column in (value_col, unit_col) if column not in frame]
+    if missing:
+        raise DatasetError(f"Ki conversion columns are missing: {missing}")
+    protected = {roles.id_col, roles.smiles_col, roles.molecular_identity_col}
+    protected.update(roles.feature_cols)
+    if value_col in protected or output_value_col in protected:
+        raise DatasetError("Ki conversion cannot overwrite identity or feature roles")
+    if output_value_col == unit_col or value_col == unit_col:
+        raise DatasetError("Value and unit columns must be distinct")
+    if output_value_col != value_col and output_value_col in frame:
+        raise DatasetError("output_value_col must be new or the input value column")
+
+    # Parse concentrations and units without changing the original input columns.
+    values = pd.to_numeric(frame[value_col], errors="coerce").to_numpy(
+        dtype=float, na_value=np.nan
+    )
+    scales = frame[unit_col].map(
+        lambda unit: factors.get(unit, np.nan) if isinstance(unit, str) else np.nan
+    ).to_numpy(dtype=float, na_value=np.nan)
+    valid_values = np.isfinite(values) & (values > 0)
+    valid_units = np.isfinite(scales)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        converted = -np.log10(values * scales)
+    valid = valid_values & valid_units & np.isfinite(converted)
+    reasons = {
+        row_id: (
+            "Invalid Ki concentration: expected a positive finite measurement"
+            if not valid_values[index]
+            else "Unsupported or missing concentration unit"
+            if not valid_units[index]
+            else "Numerical failure converting Ki to pKi"
+        )
+        for index, row_id in enumerate(frame.index)
+        if not valid[index]
+    }
+    frame = frame.loc[valid].copy()
+    frame[output_value_col] = converted[valid]
+
+    # Promote pKi to a response while retaining other declared tasks and features.
+    responses = tuple(
+        output_value_col if column == value_col else column
+        for column in roles.response_cols
+    )
+    if value_col not in roles.response_cols:
+        responses += (output_value_col,)
+    columns = roles.copy(update={"response_cols": responses})
+    result = derive_rows(
+        dataset,
+        frame,
+        operation="convert_Ki_to_pKi",
+        columns=columns,
+        reason=reasons,
+        strict=strict,
+        configuration={
+            "value_col": value_col,
+            "unit_col": unit_col,
+            "output_value_col": output_value_col,
+            "unit_factors_to_molar": factors,
+            "censoring_relations": "unchanged; invert separately for Ki to pKi",
+        },
+        versions={
+            "implementation": "ampl.dataset_ki_to_pki.v1",
+            "numpy": np.__version__,
+        },
+    )
+    if len(result) < len(dataset):
+        log.warning(
+            "Ki conversion excluded %d rows; inspect diagnostics",
             len(dataset) - len(result),
         )
     return result

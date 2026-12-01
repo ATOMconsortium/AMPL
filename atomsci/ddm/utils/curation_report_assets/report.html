@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Curation Atlas</title>
+  <style>@@STYLE@@</style>
+</head>
+<body>
+  <noscript>This offline report needs JavaScript enabled to search snapshots and follow lineage.</noscript>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Snapshot navigation">
+      <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 8L16 16L25 8M16 16V26" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="7" cy="8" r="4"/><circle cx="25" cy="8" r="4"/><circle cx="16" cy="26" r="4"/></svg><div>Curation Atlas<small>AMPL · Offline report</small></div></div>
+      <div class="sidebar-label">THE CURATION JOURNEY</div>
+      <nav id="snapshot-nav"></nav>
+      <div id="failed-step" class="failed-step" hidden></div>
+      <div class="sidebar-footer"><span class="offline-dot"></span> Self-contained · Read-only<br><span id="run-reference"></span></div>
+    </aside>
+    <main>
+      <header class="page-header"><div><div class="eyebrow">DATA, WITH A HISTORY</div><h1 id="report-title">Curation Atlas</h1><p id="report-subtitle"></p></div><span id="run-status" class="badge"></span></header>
+      <div id="fatal-error" class="notice error" role="alert" hidden></div>
+      <section class="focus-section" aria-label="Selected sample lineage">
+        <div class="lineage-panel panel">
+          <div class="panel-heading"><div><div class="eyebrow">FOLLOW A SAMPLE</div><h2 id="focus-title">Sample lineage</h2><p id="trace-summary" class="muted"></p></div><button id="expand-lineage" class="icon-button" aria-pressed="false">Expand view</button></div>
+          <div class="graph-toolbar"><div class="legend"><span><i class="legend-selected"></i>Selected sample</span><span><i class="legend-path"></i>Contributor path</span><span><i class="legend-excluded"></i>Excluded</span></div><div class="graph-tools"><button id="zoom-out" aria-label="Zoom out">−</button><button id="fit-graph" title="Fit while keeping sample cards readable">Fit</button><button id="zoom-in" aria-label="Zoom in">+</button></div></div>
+          <div id="graph-canvas" class="graph-canvas" tabindex="0" aria-label="Lineage graph. Scroll or drag to explore; select a sample card to inspect it."></div>
+          <div class="graph-footer"><span id="graph-note">Select a row to follow its story.</span><button id="show-more" hidden>Show more branches</button></div>
+          <details class="trace-list"><summary id="trace-list-label">All sample occurrences and connections</summary><div id="trace-table"></div><div class="pager"><button id="trace-prev">Previous</button><span id="trace-page"></span><button id="trace-next">Next</button></div></details>
+        </div>
+        <aside id="inspector" class="inspector panel" aria-label="Selected sample details"></aside>
+      </section>
+      <section class="data-panel panel" aria-label="Search snapshots and messages">
+        <div class="data-heading"><div class="tabs" role="tablist" aria-label="Data view"><button id="rows-tab" role="tab" aria-selected="true" aria-controls="rows-view">Snapshot rows</button><button id="messages-tab" role="tab" aria-selected="false" aria-controls="messages-view">Messages <span id="message-count"></span></button></div><span id="selected-caption" class="muted"></span></div>
+        <div id="rows-view" role="tabpanel" aria-labelledby="rows-tab">
+          <div class="search-bar"><label class="search-label">Search this snapshot<input id="row-search" type="search" placeholder="Search all column values…" autocomplete="off"></label><button id="add-filter">+ Column filter</button><button id="clear-filters" class="quiet-button">Reset</button></div>
+          <div id="column-filters" class="column-filters"></div>
+          <div id="filter-error" class="notice error" role="alert" hidden></div>
+          <div class="table-info"><strong id="active-snapshot-name"></strong><span id="row-count" class="muted" aria-live="polite"></span></div>
+          <div id="rows-table" class="table-scroll"></div>
+          <div class="pager"><span id="row-page"></span><div><button id="row-prev">Previous</button><button id="row-next">Next</button></div></div>
+        </div>
+        <div id="messages-view" role="tabpanel" aria-labelledby="messages-tab" hidden>
+          <div class="search-bar"><label class="search-label">Search recorded messages<input id="message-search" type="search" placeholder="Search reasons or stages…" autocomplete="off"></label><label>Step<select id="message-step"></select></label><label>Origin<select id="message-origin"><option value="all">All origins</option><option value="input">Input diagnostics</option><option value="step">Step diagnostics</option></select></label><label>Outcome<select id="message-outcome"><option value="all">All outcomes</option><option value="excluded">Excluded</option><option value="retained">Retained</option><option value="unspecified">Unspecified</option></select></label></div>
+          <div class="table-info"><strong>Recorded diagnostics</strong><span id="diagnostic-count" class="muted" aria-live="polite"></span></div>
+          <p class="message-explanation">Severity was not recorded. These are saved row diagnostics; Python log output is not included.</p>
+          <div id="messages-table" class="table-scroll"></div>
+          <div class="pager"><span id="message-page"></span><div><button id="message-prev">Previous</button><button id="message-next">Next</button></div></div>
+        </div>
+      </section>
+      <footer class="page-footer">AMPL Curation Atlas <span>Complete snapshot data · Explicit row lineage · No network connection</span></footer>
+    </main>
+  </div>
+  <script id="report-data" type="application/json">@@DATA@@</script>
+  <script>@@SCRIPT@@</script>
+</body>
+</html>
