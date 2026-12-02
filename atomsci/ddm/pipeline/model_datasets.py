@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import uuid
 from datetime import datetime, timedelta
+from importlib import metadata
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -124,6 +125,16 @@ class Derivation(_Contract):
     operation: str = Field(..., min_length=1)
     configuration: Dict[str, Any] = Field(default_factory=dict)
     versions: Dict[str, str] = Field(default_factory=dict)
+
+
+def _implementation_identifier(name: str) -> str:
+    """Identify a built-in operation by the installed AMPL package release.
+
+    Resolve metadata when the operation runs, without importing legacy model
+    utilities or configuring logging. Missing installation metadata is fatal;
+    a guessed version would misrepresent the operation's provenance.
+    """
+    return f"ampl:{name}:{metadata.version('atomsci-ampl')}"
 
 
 ColumnsInput: TypeAlias = Union[DatasetColumns, Mapping[str, Any]]

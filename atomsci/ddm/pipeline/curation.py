@@ -15,6 +15,7 @@ from atomsci.ddm.pipeline.model_datasets import (
     Dataset,
     DatasetColumns,
     DatasetError,
+    _implementation_identifier,
     derive_rows,
     source_frame,
 )
@@ -114,7 +115,7 @@ def base_smiles_from_smiles(
         reason="Molecular standardization failed",
         strict=strict,
         versions={
-            "implementation": "ampl.dataset_standardization.v1",
+            "implementation": _implementation_identifier("dataset_standardization"),
             "rdkit": rdkit_version,
         },
     )
@@ -283,7 +284,9 @@ def standardize_relations(
             "invert": invert,
             "missing_relation": "equality",
         },
-        versions={"implementation": "ampl.dataset_relation_standardization.v1"},
+        versions={
+            "implementation": _implementation_identifier("dataset_relation_standardization")
+        },
     )
 
     # Report excluded operators through the module logger.
@@ -421,7 +424,7 @@ def convert_Ki_to_pKi(
             "censoring_relations": "unchanged; invert separately for Ki to pKi",
         },
         versions={
-            "implementation": "ampl.dataset_ki_to_pki.v1",
+            "implementation": _implementation_identifier("dataset_ki_to_pki"),
             "numpy": np.__version__,
         },
     )
@@ -547,7 +550,7 @@ def remove_outlier_replicates(
             "max_diff_from_median": float(max_diff_from_median),
         },
         versions={
-            "implementation": "ampl.dataset_outlier_filter.v1",
+            "implementation": _implementation_identifier("dataset_outlier_filter"),
             "scipy": scipy.__version__,
         },
     )

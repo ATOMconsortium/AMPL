@@ -1,7 +1,9 @@
 """Reusable curation helpers and Dataset wrappers retain scientific row mappings."""
 
+import json
 import subprocess
 import sys
+from importlib import metadata
 
 import numpy as np
 import pandas as pd
@@ -22,6 +24,7 @@ from atomsci.ddm.pipeline.curation import (
     base_smiles_from_smiles,
     convert_Ki_to_pKi,
     remove_outlier_replicates,
+    standardize_relations,
 )
 
 
@@ -30,6 +33,79 @@ def dataset(frame):
         frame,
         DatasetColumns(id_col="id", smiles_col="smiles", response_cols=("value",)),
     )
+
+
+VERSIONED_OPERATIONS = [
+    (base_smiles_from_smiles, {}, "dataset_standardization", {"rdkit"}),
+    (
+        standardize_relations,
+        {"rel_col": "relation"},
+        "dataset_relation_standardization",
+        set(),
+    ),
+    (convert_Ki_to_pKi, {}, "dataset_ki_to_pki", set()),
+    (remove_outlier_replicates, {}, "dataset_outlier_filter", {"scipy"}),
+    (
+        aggregate_assay_data,
+        {"value_col": "value", "relation_col": None, "label_actives": False},
+        "aggregate_assay_data",
+        {"rdkit", "scipy"},
+    ),
+]
+
+
+@pytest.mark.parametrize("package_version", ["1.9.0", "9.8.7.dev1"])
+@pytest.mark.parametrize("operation,kwargs,name,libraries", VERSIONED_OPERATIONS)
+def test_implementation_package_version_and_roundtrip(
+    monkeypatch, tmp_path, package_version, operation, kwargs, name, libraries
+):
+    installed_version = metadata.version
+    monkeypatch.setattr(
+        metadata,
+        "version",
+        lambda package: package_version
+        if package == "atomsci-ampl" else installed_version(package),
+    )
+    parent = dataset(pd.DataFrame({
+        "id": ["a", "a"], "smiles": ["CCO", "CCO"], "value": [1.0, 3.0],
+        "standard_units": ["nM", "nM"], "relation": ["=", "="],
+    }))
+    result = operation(parent, **kwargs)
+    versions = result.history[-1].versions
+    assert versions["implementation"] == f"ampl:{name}:{package_version}"
+    assert {"pandas", "numpy"} | libraries <= versions.keys()
+    assert versions["pandas"] == pd.__version__
+    assert versions["numpy"] == np.__version__
+    assert parent.history == ()
+
+    path = save_dataset(result, tmp_path / "versioned")
+    restored = load_dataset(path)
+    assert restored.equals(result)
+    assert restored.history == result.history
+    assert restored.lineage == result.lineage
+    assert restored.diagnostics == result.diagnostics
+    manifest = json.loads((path / "manifest.json").read_text())
+    assert manifest["format_version"] == manifest["fingerprint_version"] == 1
+    assert set(manifest["versions"]) == {"pandas", "numpy", "pyarrow"}
+
+
+@pytest.mark.parametrize("operation,kwargs,name,libraries", VERSIONED_OPERATIONS)
+def test_implementation_requires_installed_package(monkeypatch, operation, kwargs, name, libraries):
+    installed_version = metadata.version
+
+    def unavailable(package):
+        if package == "atomsci-ampl":
+            raise metadata.PackageNotFoundError(package)
+        return installed_version(package)
+
+    monkeypatch.setattr(metadata, "version", unavailable)
+    parent = dataset(pd.DataFrame({
+        "id": ["a"], "smiles": ["CCO"], "value": [1.0],
+        "standard_units": ["nM"], "relation": ["="],
+    }))
+    with pytest.raises(metadata.PackageNotFoundError, match="atomsci-ampl"):
+        operation(parent, **kwargs)
+    assert parent.history == ()
 
 
 def test_source_frame_and_derive_rows_preserve_repeats_order_and_exclusions(tmp_path):

@@ -16,6 +16,7 @@ from scipy.stats import norm
 from atomsci.ddm.utils.struct_utils import base_smiles_from_smiles
 from atomsci.ddm.pipeline.model_datasets import (
     Dataset, DatasetColumns, DatasetError, RowDiagnostic, RowLineage, derive_rows, source_frame,
+    _implementation_identifier,
 )
 
 log = logging.getLogger(__name__)
@@ -651,7 +652,7 @@ def aggregate_assay_data(
         diagnostics=diagnostics,
         strict=strict,
         versions={
-            "implementation": "ampl.aggregate_assay_data.v1",
+            "implementation": _implementation_identifier("aggregate_assay_data"),
             "rdkit": rdkit.__version__,
             "numpy": np.__version__,
             "pandas": pd.__version__,

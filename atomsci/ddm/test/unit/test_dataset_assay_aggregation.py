@@ -1,6 +1,7 @@
 """Dataset curation contracts and scientific compatibility for assay aggregation."""
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -286,17 +287,14 @@ def test_notebook_executes_and_preserves_provenance(tmp_path, monkeypatch):
         ).read_text()
     )
     assert notebook["nbformat"] == 4
-    monkeypatch.chdir(ROOT)
-    import tempfile
-
-    mkdtemp = tempfile.mkdtemp
-
-    def notebook_directory(*args, **kwargs):
-        if kwargs.get("prefix") == "ampl-dataset-curation-":
-            kwargs["dir"] = tmp_path
-        return mkdtemp(*args, **kwargs)
-
-    monkeypatch.setattr(tempfile, "mkdtemp", notebook_directory)
+    # Run relative notebook paths in isolation, including persistent demo outputs.
+    input_dir = tmp_path / "dataset"
+    input_dir.mkdir()
+    shutil.copyfile(
+        ROOT / "atomsci/ddm/examples/tutorials/dataset/SLC6A3_Ki.csv",
+        input_dir / "SLC6A3_Ki.csv",
+    )
+    monkeypatch.chdir(tmp_path)
     namespace = {"display": lambda *args: None}
     for index, cell in enumerate(notebook["cells"]):
         if cell["cell_type"] == "code":
