@@ -75,12 +75,13 @@ def curate():
 
     assert(hlmc_df.shape == (5348, 3)), 'Error: Incorrect data size'
 
-    tolerance=10
-    column='value'
-    list_bad_duplicates='Yes'
-    data=hlmc_df
-    max_std=20
-    curated_df=curate_data.average_and_remove_duplicates (column, tolerance,list_bad_duplicates, data, max_std, compound_id='compound_id',smiles_col='rdkit_smiles')
+    # Keep the response/SMILES names expected by the existing model configs.
+    hlmc_df['relation'] = '='
+    curated_df = curate_data.aggregate_assay_data(
+        hlmc_df, value_col='value', output_value_col='VALUE_NUM_mean',
+        label_actives=False, id_col='compound_id', smiles_col='rdkit_smiles',
+        relation_col='relation',
+    ).rename(columns={'base_rdkit_smiles': 'rdkit_smiles'})
 
     data_filename="hlm_clearance_curated.csv"
 

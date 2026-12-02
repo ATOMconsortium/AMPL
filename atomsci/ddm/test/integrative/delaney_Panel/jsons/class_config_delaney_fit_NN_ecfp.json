@@ -10,7 +10,7 @@
     "comment": "----------------------------------------",
     "comment": "Note: dataset_key must be a path/file name: E.G. ./dataset.csv",
     "dataset_key": "./delaney-processed_curated_fit.csv",
-    "id_col": "Compound ID",
+    "id_col": "compound_id",
     "smiles_col": "smiles",
 
     "comment": "Prediction Type",

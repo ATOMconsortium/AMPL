@@ -76,20 +76,15 @@ def test_aggregate_assay_data():
     agg_df.to_csv(agg_file, index=False)
     print(f"Wrote aggregated data to {agg_file}")
 
-def test_average_and_remove_duplicates():
-    """Test outlier removal and averaging using deprecated curation function"""
+def test_aggregate_assay_data_without_outlier_filter():
+    """Test aggregation of raw replicate measurements without outlier filtering."""
     raw_df = get_raw_data()
 
-    # tolerance: In each iteration, remove replicate measurements that differ from their mean by more than this percentage of the mean
-    tolerance = 50  # percentage
-    column = 'log_efflux_ratio' # column containing measurement values
-    list_bad_duplicates = 'Yes'
-    data = raw_df
-    # max_std: Remove compounds whose standard deviation across replicates exceeds this value
-    max_std = 0.5
-
-    curated_df = curate_data.average_and_remove_duplicates(
-        column, tolerance, list_bad_duplicates, data, max_std, compound_id='compound_id', smiles_col='base_rdkit_smiles')
+    curated_df = curate_data.aggregate_assay_data(
+        raw_df.dropna(subset=['log_efflux_ratio']), value_col='log_efflux_ratio',
+        label_actives=False, id_col='compound_id', smiles_col='base_rdkit_smiles',
+        relation_col='relation',
+    )
     print(f"Averaged data has {len(curated_df)} rows, {len(set(curated_df.base_rdkit_smiles.values))} unique compounds")
 
     curated_file = f"{script_path}/{test_file_prefix}-curated.csv"

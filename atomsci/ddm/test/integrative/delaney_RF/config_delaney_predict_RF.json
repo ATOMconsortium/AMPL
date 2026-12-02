@@ -1,7 +1,7 @@
 {
     "comment": "Input file",
     "comment": "----------------------------------------",
-    "id_col": "Compound ID",
+    "id_col": "compound_id",
     "smiles_col": "smiles",
     "response_cols": "measured log solubility in mols per litre",
 

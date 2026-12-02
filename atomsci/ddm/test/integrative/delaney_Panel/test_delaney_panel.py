@@ -38,19 +38,14 @@ def curate():
         raw_df['rdkit_smiles'] = raw_df['smiles'].apply(curate_data.base_smiles_from_smiles)
         raw_df['inchi_key'] = raw_df['smiles'].apply(struct_utils.smiles_to_inchi_key)
 
-        # Check for duplicate compounds based on SMILES string
-        # Average the response value for duplicates
-        # Remove compounds where response value variation is above the threshold
-        # tolerance=% of individual respsonse value is allowed to different from the average to be included in averaging.
-        # max_std = maximum allowed standard deviation for computed average response value
-        tolerance = 10  # percentage
+        # Aggregate uncensored replicate measurements by standardized structure.
         column = 'measured log solubility in mols per litre'
-        list_bad_duplicates = 'Yes'
-        data = raw_df
-        max_std = 100000  # esentially turned off in this example
-        data['compound_id'] = data['inchi_key']
-        curated_df = curate_data.average_and_remove_duplicates(
-            column, tolerance, list_bad_duplicates, data, max_std, compound_id='compound_id', smiles_col='rdkit_smiles')
+        raw_df['compound_id'] = raw_df['inchi_key']
+        raw_df['relation'] = '='
+        curated_df = curate_data.aggregate_assay_data(
+            raw_df, value_col=column, label_actives=False,
+            id_col='compound_id', smiles_col='rdkit_smiles', relation_col='relation',
+        ).rename(columns={'base_rdkit_smiles': 'smiles'})
 
         # add additional columns for other forms of prediction
         # e.g. classification and multi task
@@ -63,7 +58,7 @@ def curate():
         curated_df[column_class+'2'] = curated_df[column_class]
 
         # Check distribution of response values
-        assert (curated_df.shape[0] == 1116), 'Error: Incorrect number of compounds'
+        assert (curated_df.shape[0] == 1117), 'Error: Incorrect number of compounds'
 
         curated_df.to_csv('delaney-processed_curated.csv')
 
